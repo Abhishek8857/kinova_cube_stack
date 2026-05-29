@@ -19,7 +19,7 @@ _ASSET_DIR = "/root/workspaces/isaac-sim-lab/overlay_ws/src/robot_usd_files/isaa
 class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     # Environment
     decimation: int = 2
-    episode_length_s: float = 5.0
+    episode_length_s: float = 2.0
     
     # Spaces
     action_space: int = 1
@@ -45,12 +45,12 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
             rot=(1.0, 0.0, 0.0, 0.0), 
             joint_pos={
                 "joint_1": 0.0,
-                "joint_2": 0.0,
-                "joint_3": 0.0,
-                "joint_4": 0.0,
+                "joint_2": -0.7650,
+                "joint_3": -3.15,
+                "joint_4": -2.13,
                 "joint_5": 0.0,
-                "joint_6": 0.0,
-                "joint_7": 0.0,
+                "joint_6": -1.2,
+                "joint_7": 1.55,
                 "finger_joint": 0.0
             },
         ),
@@ -69,7 +69,21 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
                 joint_names_expr=["finger_joint"],
                 stiffness=50.0,
                 damping=5.0
+            ),
+            "gripper_mimic": ImplicitActuatorCfg(
+                joint_names_expr=[
+                    "right_outer_knuckle_joint",
+                    "right_outer_finger_joint",
+                    "right_inner_finger_joint",
+                    "right_inner_finger_knuckle_joint",
+                    "left_outer_finger_joint",
+                    "left_inner_finger_joint",
+                    "left_inner_finger_knuckle_joint",
+                ],
+                stiffness=0.0,
+                damping=0.1,
             )
+            
         }
     )
     
@@ -90,8 +104,6 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
             pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"
         )
     )
-    
-    
     
     # Table
     table_cfg: sim_utils.UsdFileCfg = sim_utils.UsdFileCfg(
