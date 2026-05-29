@@ -6,6 +6,7 @@
 import isaaclab.sim as sim_utils
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets import ArticulationCfg, RigidObjectCfg
+from isaaclab.sensors import CameraCfg
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
@@ -32,7 +33,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     scene: InteractiveSceneCfg = InteractiveSceneCfg(
         num_envs=16,
         env_spacing=3,
-        replicate_physics=True
+        replicate_physics=False
     )
     
     # Robot
@@ -44,26 +45,58 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
             rot=(1.0, 0.0, 0.0, 0.0), 
             joint_pos={
                 "joint_1": 0.0,
-                "joint_2": 0.26,
-                "joint_3": 3.14,
-                "joint_4": -2.27,
+                "joint_2": 0.0,
+                "joint_3": 0.0,
+                "joint_4": 0.0,
                 "joint_5": 0.0,
-                "joint_6": 0.96,
-                "joint_7": 1.57,
+                "joint_6": 0.0,
+                "joint_7": 0.0,
+                "finger_joint": 0.0
             },
         ),
         actuators={
             "arm_joints": ImplicitActuatorCfg(
-                joint_names_expr=["joint_[1-7]"],
+                joint_names_expr=["joint_[1-4]"],
                 stiffness=80.0,
                 damping=4.0,
+            ),
+            "arm_wrist": ImplicitActuatorCfg(
+                joint_names_expr=["joint_[5-7]"],
+                stiffness=100.0,
+                damping=10.0,
+            ),
+            "gripper": ImplicitActuatorCfg(
+                joint_names_expr=["finger_joint"],
+                stiffness=50.0,
+                damping=5.0
             )
         }
     )
     
+    
+    # Camera Config
+    camera_cfg: CameraCfg = CameraCfg(
+        prim_path="/World/envs/env_.*/Robot/kinova_robotiq/gen3n7_instanceable/end_effector_link/camera_mount/RSD455",
+        update_period=0.1,
+        height=480,
+        width=640,
+        data_types=["rgb", "distance_to_image_plane"],
+        
+        # Using the camera prim already from the USD
+        spawn=None,
+        
+        # Offset kept as identity as the orientation is already in the USD
+        offset=CameraCfg.OffsetCfg(
+            pos=(0.0, 0.0, 0.0), rot=(1.0, 0.0, 0.0, 0.0), convention="world"
+        )
+    )
+    
+    
+    
     # Table
-    table_cfg = sim_utils.UsdFileCfg(
+    table_cfg: sim_utils.UsdFileCfg = sim_utils.UsdFileCfg(
         usd_path=f"{_ASSET_DIR}/thor_table.usd",
+        collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=True),
     )
    
     # Red Cube 
