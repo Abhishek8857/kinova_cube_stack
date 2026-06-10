@@ -24,6 +24,31 @@ class KinovaCubeStackEnv(DirectRLEnv):
 
     def __init__(self, cfg: KinovaCubeStackEnvCfg, render_mode: str | None = None, **kwargs):
         super().__init__(cfg, render_mode, **kwargs)
+        
+        # Find the end effector position
+        self.eef_id = self.robot.find_bodies("end_effector_link")[0][0]
+        
+        # Find the Finger position
+        self.finger_id = self.robot.find_joints("finger_joint")[0][0]
+        
+        self._arm_joint_ids, _ = self.robot.find_joints(
+            ["joint_1", "joint_2", "joint_3", "joint_4", 
+            "joint_5", "joint_6", "joint_7", "finger_joint"])
+        
+        
+        # ----------- DEBUG ----------------
+        # joints = ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6", "joint_7", "finger_joint"]
+        # print(f"[INFO] Joints = {self.robot.find_joints('finger_joint')}")
+        # print(f"[INFO] End Effector Index: {self.eef_id}")
+        # print(f"[INFO] Finger Joint Index: {self.finger_id}")
+        # print(f"[INFO] Controlled Joint indices: {self._arm_joint_ids}")
+        # print(f"[INFO] Joint Positions: {self.robot.data.joint_pos}")
+        # print(f"[INFO] Soft joint Position Limits: {self.robot.data.soft_joint_pos_limits}")
+        # print(f"[INFO] Cube Data : {self.red_cube.data.root_pos_w}")
+        # print(f"[INFO] Env Data : {self.scene.env_origins}")
+                
+        self._actions = torch.zeros(self.num_envs, 8, device=self.device)
+        self._delta_joint_pos = torch.zeros(self.num_envs, 8, device=self.device)
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
@@ -52,26 +77,35 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Light
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0)
         light_cfg.func("/World/Light", light_cfg)
-
-        # Find the end effector position
-        self.eef_id = self.robot.find_bodies("end_effector_link")[0][0]
-        
-        # Find the Finger position
-        self.finger_id = self.robot.find_joints("finger_joint")[0][0]
-        
-        print(f"[INFO] End Effector Index: {self.eef_id}")
-        print(f"[INFO] Finger Joint Index: {self.finger_id}")
-        
-
     
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
-        pass
-    
+        # Actions come raw from the policy hence we need to scale them down
+        # This is important so that the robot can do small, controlled movements 
+        # Without this the robot would violently snap and move to extreme positions
+        
+        self.actions = actions.clone().clamp(-1.0, 1.0)
+        self.delta_joint_pos = self.actions * 0.05
+            
     def _apply_action(self) -> None:
-        pass
+        # Get the current joint positions first
+        current_joint_positions = self.robot.data.joint_pos[:, self._arm_joint_ids]
+        
+        # Add Small delta to get the new target positions
+        target_joint_positions = current_joint_positions + self.delta_joint_pos
+        
+        # Clamp the joint limits so that the robot can never reach impossible positions
+        limits = self.robot.data.soft_joint_pos_limits[:, self._arm_joint_ids, :]
+        target_joint_positions = target_joint_positions.clamp(
+            limits[..., 0],                                                                     # Lower Bound 
+            limits[..., 1]                                                                      # Upper Bound
+            )
+        
+        # Send them to the robot PD Controller
+        self.robot.set_joint_position_target(target_joint_positions, joint_ids=self._arm_joint_ids)
+        
+        
     
     def _get_observations(self) -> dict:
-    
         # Get the Camera observations from (N, H, W, 4) i.e RGBA channels to  in (N, H, W, 3) i.e RGB Channel
         # where N = Number of Environments, H = height, W = Width, and :3 removes the Alpha channel
         # rgb = self.camera.data.output["rgb"][..., :3]
@@ -82,7 +116,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # We subtract the env_origins to get the position RELATIVE to this environments origin
         red_cube_pos = self.red_cube.data.root_pos_w - self.scene.env_origins              # shape : (N, 3)
         red_cube_rot = self.red_cube.data.root_quat_w                                      # shape : (N, 4)
-        
+
         # ---- Get position of the green cube ----
         green_cube_pos = self.green_cube.data.root_pos_w - self.scene.env_origins          # shape : (N, 3)
         green_cube_rot = self.green_cube.data.root_quat_w                                  # shape : (N, 4)
@@ -90,22 +124,28 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # ---- Get position of the end effector ----
         # body_pose_w gives us positions of all links, we only need from the end effector
         # we do the same with body_quat_w
-        eef_pos = self.robot.data.body_pose_w[:, self.eef_id, :] - self.scene.env_origins  # shape : (N, 3)
+        eef_pos = self.robot.data.body_pos_w[:, self.eef_id, :] - self.scene.env_origins  # shape : (N, 3)
         eef_rot = self.robot.data.body_quat_w[:, self.eef_id, :]                           # shape : (N, 4)
         
         # ---- Get the Gripper State -----
         # joint_pos gives us all joint angles, we only need for the gripper
         # We have to use unsqueeze because we need to convert shape (N,) to (N, -1)
-        finger = self.robot.data.joint_pos[:, self.finger_id, :].unsqueeze(-1)              # shape : (N, 1)
+        finger = self.robot.data.joint_pos[:, self.finger_id].unsqueeze(-1)              # shape : (N, 1)
         
         # ---- Get Relative position of the red cube to end effector ----
         # This will allow us to determine where the red cube is w.r.t the end effector 
         # Directly relevant for polica training
         red_cube_to_eef = red_cube_pos - eef_pos
         
+         # ------ DEBUG ---------
+        # if self.num_envs > 0:
+        #     print(f"[DEBUG] red_cube_pos env0: {red_cube_pos[0].cpu().numpy()}")
+        #     print(f"[DEBUG] eef_pos env0: {eef_pos[0].cpu().numpy()}")
+        #     print(f"[DEBUG] finger env0:  {finger[0].cpu().numpy()}")
+            
         # ---- Now we stack everything into one flat vector per environment ----
         # Final shape (N, 25)
-        torch.cat([
+        obs = torch.cat([
             red_cube_pos,       # Red Cube Position
             red_cube_rot,       # Red Cube Rotation
             green_cube_pos,     # Green Cube Position
@@ -114,16 +154,99 @@ class KinovaCubeStackEnv(DirectRLEnv):
             eef_rot,            # End Effector Rotation
             finger,             # Finger Position: is the gripper open
             red_cube_to_eef     # Distance from the red cube to the gripper       
-        ])
+        ], dim=-1)
 
+        return {"policy": obs}
     
 
     def _get_rewards(self) -> torch.Tensor:
-        return torch.zeros(self.num_envs, device=self.device)
-
+        
+        # First collect the data required
+        eef_pos = self.robot.data.body_pos_w[:, self.eef_id, :] - self.scene.env_origins
+        red_pos = self.red_cube.data.root_pos_w - self.scene.env_origins
+        green_pos = self.green_cube.data.root_pos_w - self.scene.env_origins
+        finger = self.robot.data.joint_pos[:, self.finger_id]
+        
+        # ------- Stage 1: Reaching the Cube --------------
+        # How far is the cube from the arm
+        # We employ tanh to compress the distance between 0.0 and 1.0
+        # This will allow us to calculate the reward accordingly:  low if far, high if close
+        
+        # Calculate the Euclidian distance between the two 3D Points
+        dist_eef_from_red_cube = torch.norm(eef_pos - red_pos) 
+        reach_reward = 1.0 - torch.tanh(dist_eef_from_red_cube/0.1)
+        
+        # -------- Stage 2: Grasping ----------------------
+        # Reward is given only if both conditions are true
+        # 1: The Gripper is close enough to the cube
+        # 2: The Gripper is closing 
+        is_near_red_cube = dist_eef_from_red_cube < 0.08                                # Is it within 8 cm
+        is_gripper_closed = finger > 0.3                                                # Is it grasping
+        grasp_reward = (is_near_red_cube and is_gripper_closed).float() * 2.0
+        
+        # -------- Stage 3: Lifting ----------------------
+        # The Red cube spawns at z=0.88, so we give reward to the robot for lifting it
+        red_cube_spawn_z = 0.88
+        lift_height = ((red_pos[:, 2]) - red_cube_spawn_z).clamp(min=0.0)               # Cannot go negative
+        lift_reward = lift_height * 10.0
+        
+        # -------- Stage 4: Placing ---------------------
+        # Reward given only of the red cube has been lifted ( z > table + 5cm)
+        # Reward added for moving the red cube (XY) to the green cubes (XY) position
+        is_lifted = red_pos[:, 2] > (red_cube_spawn_z + 0.05)
+        dist_to_green = torch.norm(red_pos[:, :2] - green_pos[:, :2], dim=-1)
+        placing_reward = is_lifted.float() * (1.0 - torch.tanh(dist_to_green/0.1)) * 3.0
+        
+        # -------- Stage 5: Success ---------------------
+        # Calculate the full 3D Distance between the cubes 
+        # If the red cube is sitting on the green cube, distance should be ~cube height
+        dist_red_to_green_cube = torch.norm(red_pos - green_pos, dim=-1)
+        success = dist_red_to_green_cube < 0.06                                        # Stacked
+        success_reward = success.float() * 10.0
+        
+        # Additional Rewards
+        # 1. Introduce a time penalty, a small penalty to incentivise the robot to be fast
+        # Without this the robot might stand still and keep on collecting reaching reward forever
+        time_penalty = -0.01
+        
+        # Return all the rewards
+        total_rewards = (
+            reach_reward + 
+            grasp_reward + 
+            lift_reward + 
+            placing_reward + 
+            success_reward + 
+            time_penalty
+            )
+        
+        # print(f"[INFO] Reward Collected: f{total_rewards}")
+        return total_rewards
+                
+          
+    
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
-        terminated = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        # Time out
         time_out = self.episode_length_buf >= self.max_episode_length - 1
+
+        # Terminate if any joint goes out of safe range
+        joint_pos = self.robot.data.joint_pos[:, self._arm_joint_ids]
+        limits = self.robot.data.soft_joint_pos_limits[:, self._arm_joint_ids, :]
+
+        joint_out_of_range = (
+            (joint_pos < limits[..., 0]) | (joint_pos > limits[..., 1])
+        ).any(dim=-1)
+
+        # Terminate if either cube falls off the table
+        red_cube_fell = self.red_cube.data.root_pos_w[:, 2] < 0.5
+        green_cube_fell = self.green_cube.data.root_pose_w[:, 2] < 0.5
+        
+        # Terminate on success
+        red_pos = self.red_cube.data.root_pos_w - self.scene.env_origins
+        green_pos = self.green_cube.data.root_pos_w - self.scene.env_origins
+        success   = torch.norm(red_pos - green_pos, dim=-1) < 0.06
+
+        terminated = joint_out_of_range | red_cube_fell | green_cube_fell | success
+        
         return terminated, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | None):

@@ -19,11 +19,11 @@ _ASSET_DIR = "/root/workspaces/isaac-sim-lab/overlay_ws/src/robot_usd_files/isaa
 class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     # Environment
     decimation: int = 2
-    episode_length_s: float = 2.0
+    episode_length_s: float = 10.0
     
     # Spaces
-    action_space: int = 1
-    observation_space: int = 1
+    action_space: int = 8 # For joint space
+    observation_space: int = 25
     state_space: int = 0
     
     # Simulation
@@ -33,7 +33,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     scene: InteractiveSceneCfg = InteractiveSceneCfg(
         num_envs=16,
         env_spacing=3,
-        replicate_physics=False
+        replicate_physics=False     
     )
     
     # Robot
@@ -57,13 +57,13 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
         actuators={
             "arm_joints": ImplicitActuatorCfg(
                 joint_names_expr=["joint_[1-4]"],
-                stiffness=80.0,
-                damping=4.0,
+                stiffness=400.0,
+                damping=40.0,
             ),
             "arm_wrist": ImplicitActuatorCfg(
                 joint_names_expr=["joint_[5-7]"],
-                stiffness=100.0,
-                damping=10.0,
+                stiffness=400.0,
+                damping=40.0,
             ),
             "gripper": ImplicitActuatorCfg(
                 joint_names_expr=["finger_joint"],
