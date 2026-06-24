@@ -13,7 +13,7 @@ from . import agents
 
 
 gym.register(
-    id="Kinova-Cube-Stack-Direct-v0",
+    id="cube-stack",
     entry_point=f"{__name__}.kinova_cube_stack_env:KinovaCubeStackEnv",
     disable_env_checker=True,
     kwargs={

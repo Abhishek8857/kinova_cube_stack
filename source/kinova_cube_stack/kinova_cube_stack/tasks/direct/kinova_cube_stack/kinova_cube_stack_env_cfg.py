@@ -19,11 +19,11 @@ _ASSET_DIR = "/root/workspaces/isaac-sim-lab/overlay_ws/src/robot_usd_files/isaa
 class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     # Environment
     decimation: int = 2
-    episode_length_s: float = 10.0
+    episode_length_s: float = 20.0
     
     # Spaces
     action_space: int = 8 # For joint space
-    observation_space: int = 25
+    observation_space: int = 47
     state_space: int = 0
     
     # Simulation
@@ -46,12 +46,19 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
             joint_pos={
                 "joint_1": 0.0,
                 "joint_2": -0.7650,
-                "joint_3": -3.15,
+                "joint_3": 3.14,
                 "joint_4": -2.13,
                 "joint_5": 0.0,
                 "joint_6": -1.2,
                 "joint_7": 1.55,
-                "finger_joint": 0.0
+                "finger_joint": 0.0,
+                "right_outer_knuckle_joint":        0.0,
+                "left_outer_finger_joint":          0.0,
+                "right_outer_finger_joint":         0.0,
+                "left_inner_finger_joint":         -0.0,
+                "right_inner_finger_joint":         0.0,
+                "left_inner_finger_knuckle_joint": -0.0,
+                "right_inner_finger_knuckle_joint": -0.0,
             },
         ),
         actuators={
@@ -67,23 +74,22 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
             ),
             "gripper": ImplicitActuatorCfg(
                 joint_names_expr=["finger_joint"],
-                stiffness=50.0,
-                damping=5.0
-            ),
-            "gripper_mimic": ImplicitActuatorCfg(
+                stiffness=400.0,
+                damping=40.0
+            ) ,
+            "gripper_mimic": ImplicitActuatorCfg(   
                 joint_names_expr=[
                     "right_outer_knuckle_joint",
-                    "right_outer_finger_joint",
-                    "right_inner_finger_joint",
-                    "right_inner_finger_knuckle_joint",
                     "left_outer_finger_joint",
+                    "right_outer_finger_joint",
                     "left_inner_finger_joint",
+                    "right_inner_finger_joint",
                     "left_inner_finger_knuckle_joint",
+                    "right_inner_finger_knuckle_joint",
                 ],
-                stiffness=0.0,
-                damping=0.1,
-            )
-            
+                stiffness=200.0,
+                damping=20.0,
+            ),
         }
     )
     
@@ -116,7 +122,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
         prim_path="/World/envs/env_.*/RedCube",
         spawn=sim_utils.UsdFileCfg(usd_path=f"{_ASSET_DIR}/red_block.usd"),
         init_state=RigidObjectCfg.InitialStateCfg(
-            pos=(0.45, -0.08, 0.88),
+            pos=(0.45, -0.1, 0.88),
         ),
     )
     
@@ -125,7 +131,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
         prim_path="/World/envs/env_.*/GreenCube",
         spawn=sim_utils.UsdFileCfg(usd_path=f"{_ASSET_DIR}/green_block.usd"),
         init_state=RigidObjectCfg.InitialStateCfg(  
-            pos=(0.45, 0.08, 0.88),
+            pos=(0.45, 0.1, 0.88),
         ),
         
     )
