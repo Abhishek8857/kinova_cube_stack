@@ -230,18 +230,24 @@ class KinovaCubeStackEnv(DirectRLEnv):
         finger = self.robot.data.joint_pos[:, self.finger_id]
         
         # 2. Height of the cubes being manipulated 
-        red_cube_height = red_pos[:, 2] - self.cube_spawn_z
-        green_cube_height = green_pos[:, 2] - self.cube_spawn_z
-
-        # 3. Is the Gripper open and close 
-        # finger_joint: 0.0 = Gripper open ; 0.7854 = Gripper Closed
-        raw_gripper_fraction = finger / 0.7854
-        gripper_close_weight = torch.clamp(raw_gripper_fraction, min=0.0, max=1.0)   
+        red_cube_height = (red_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
+        green_cube_height = (green_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
            
-        # 4. Calculate the Euclidian distance between the two 3D Points
+        # 3. Calculate the Euclidian distance between the two 3D Points
         dist_eef_from_red_cube = torch.norm(eef_pos - red_pos, dim=-1)
         is_gripper_open = (finger < 0.1).float()  # Will return 1.0 of close 0.0 if open
-          
+        
+        # 4. Other Values 
+        # How close is the gripper to the cube 
+        # 0cm: 1.0  ; 6cm: 0.5 ; 12 cm: 0.0
+        is_gripper_close_enough = dist_eef_from_red_cube < 0.06
+        is_gripper_closed = finger > 0.5       
+        raw_gripper_fraction = finger / 0.7854
+        # finger_joint: 0.0 = Gripper open ; 0.7854 = Gripper Closed
+        raw_proximity = 1.0 - (dist_eef_from_red_cube / 0.02)
+        proximity_weight = torch.clamp(raw_proximity, min=0.0, max=1.0)
+        gripper_close_weight = torch.clamp(raw_gripper_fraction, min=0.0, max=1.0)   
+        
         # ------- Stage 1: Reaching the Cube --------------
         # How far is the cube from the arm
         # We employ tanh to compress the distance between 0.0 and 1.0
@@ -249,7 +255,15 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3)) * is_gripper_open
         
         # Need to make sure the reach reward is more continous which cannot be achieved with is_gripper_open
-        reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3)) * (1.0 - gripper_close_weight)
+        # reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3)) * (1.0 - gripper_close_weight)
+        # This also did not work as the reach reward does not taper off to make grasping lucrative
+        
+        # Trying to taper off the reward
+        # reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3)) * (1.0 - (is_gripper_close_enough * gripper_close_weight))
+        # Wow what a suprise that this also didnt work....
+        
+        # Trying this now 
+        reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3))
         
         # -------- Stage 2: Grasping ----------------------
         # Reward is given only if both conditions are true
@@ -261,33 +275,37 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         # Above code provides too binary reward style, we need somthing continous
         
-        # Calculate required values
-        # How close is the gripper to the cube 
-        # 0cm: 1.0  ; 6cm: 0.5 ; 12 cm: 0.0
-        raw_proximity = 1.0 - (dist_eef_from_red_cube / 0.12)
-        proximity_weight = torch.clamp(raw_proximity, min=0.0, max=1.0)
-        is_gripper_close_enough = dist_eef_from_red_cube < 0.03
-        is_gripper_closed = finger > 0.5       
-                 
-        # Now we combine i.e reward high only when both are true simultaneously
-        grasp_reward = proximity_weight * gripper_close_weight * 3.0
-        
-
         # PENALTY DID NOT WORK – SAD :(
         # Add Penalty if the gripper closes before reaching the cube
         # Training notices closed gripper by the time it reaches the cube 
         # gripper_early_close_penalty = ((dist_eef_from_red_cube > 0.06).float() * gripper_close_weight * -0.5)
         
-        # We are adding a bonus reward to ensure the policy learns to go to the cube
-        # If both true give bonus reward
-        grasping_bonus = is_gripper_close_enough.float() * gripper_close_weight * 3.0
-        grasp_reward += grasping_bonus       
-    
+        # Now we combine i.e reward high only when both are true simultaneously
+        grasp_attempt = is_gripper_close_enough.float() * gripper_close_weight * 2.0
+
+        # Give it a reward if its able to hold the cube 
+        holding_reward = is_gripper_close_enough * gripper_close_weight * red_cube_height * 40.0
+        
+        # Lifting Bonus 
+        lifting_bonus = is_gripper_close_enough * gripper_close_weight * (red_cube_height > 0.01) * 5.0
+        
+        # Real cost for closing while not in range — sized to actually beat the old exploit
+        premature_close_penalty = (~is_gripper_close_enough).float() * gripper_close_weight * -1.0
+
+        # Add up all the rewards
+        # grasp_reward = grasp_attempt + holding_reward + lifting_bonus       
+        grasp_reward = grasp_attempt + premature_close_penalty + holding_reward + lifting_bonus
+
         # -------- Stage 3: Lifting ----------------------
         # The Red cube spawns at z=0.88, so we give reward to the robot for lifting it
         red_cube_spawn_z = 0.88
         lift_height = ((red_pos[:, 2]) - red_cube_spawn_z).clamp(min=0.0)               # Cannot go negative
-        lift_reward = lift_height * 10.0
+        
+        # Lifting too high penalty
+        threshold_distance = 0.30
+
+        # lift_reward = lift_height * 30
+        lift_reward = lift_height.clamp(max=threshold_distance) * 30.0
         
         # -------- Stage 4: Placing ---------------------
         # Reward given only of the red cube has been lifted ( z > table + 5cm)
@@ -329,7 +347,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
                 f"Lift={lift_reward.mean():.3f} | "
                 f"Place={placing_reward.mean():.3f} | "
                 f"Success={success_reward.mean():.3f} | "
-                f"Total={total_rewards.item():.3f}"
+                f"Total={total_rewards.mean().item():.3f}"
             )
             
         # print(f"[INFO] Reward Collected: f{total_rewards}")

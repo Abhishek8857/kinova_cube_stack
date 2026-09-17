@@ -13,7 +13,7 @@ from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 
 
-_ASSET_DIR = "/root/workspaces/isaac-sim-lab/overlay_ws/src/robot_usd_files/isaaclab_assets/"
+_ASSET_DIR = "/root/isaaclab_assets"
 
 @configclass
 class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
