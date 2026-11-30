@@ -47,7 +47,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.delta_joint_pos = torch.zeros(self.num_envs, 8, device=self.device)
         
         # We Need to add offset to the tool as we cant select the end_effector_link as measuring point
-        self.tcp_offset = torch.tensor([0.0, 0.0, 0.17], device=self.device)
+        self.tcp_offset = torch.tensor([0.0, 0.0, 0.15], device=self.device)
         
         # ----------- DEBUG ----------------
         # joints = ["joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6", "joint_7", "finger_joint"]
@@ -232,7 +232,13 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # 2. Height of the cubes being manipulated 
         red_cube_height = (red_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
         green_cube_height = (green_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
-           
+         
+        # 2.5: Split distance into  XY and Z components  
+        xy_align_thresh = 0.015 
+        z_depth_thresh = 0.03   
+        xy_dist_to_red = torch.norm(eef_pos[:, :2] - red_pos[:, :2], dim=-1)
+        z_dist_to_red = torch.abs(eef_pos[:, 2] - red_pos[:, 2])
+        
         # 3. Calculate the Euclidian distance between the two 3D Points
         dist_eef_from_red_cube = torch.norm(eef_pos - red_pos, dim=-1)
         is_gripper_open = (finger < 0.1).float()  # Will return 1.0 of close 0.0 if open
@@ -240,11 +246,15 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # 4. Other Values 
         # How close is the gripper to the cube 
         # 0cm: 1.0  ; 6cm: 0.5 ; 12 cm: 0.0
-        is_gripper_close_enough = dist_eef_from_red_cube < 0.06
-        is_gripper_closed = finger > 0.5       
+        # is_gripper_close_enough = dist_eef_from_red_cube < 0.02
+        is_gripper_close_enough = (xy_dist_to_red < xy_align_thresh) & (z_dist_to_red < z_depth_thresh)
+        
+        is_gripper_closed = finger > 0.3     
         raw_gripper_fraction = finger / 0.7854
         # finger_joint: 0.0 = Gripper open ; 0.7854 = Gripper Closed
-        raw_proximity = 1.0 - (dist_eef_from_red_cube / 0.02)
+        # raw_proximity = 1.0 - (dist_eef_from_red_cube / 0.02)
+        # proximity_weight = torch.clamp(raw_proximity, min=0.0, max=1.0)
+        raw_proximity = 1.0 - (xy_dist_to_red / xy_align_thresh)
         proximity_weight = torch.clamp(raw_proximity, min=0.0, max=1.0)
         gripper_close_weight = torch.clamp(raw_gripper_fraction, min=0.0, max=1.0)   
         
@@ -265,62 +275,16 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Trying this now 
         reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3))
         
-        # -------- Stage 2: Grasping ----------------------
-        # Reward is given only if both conditions are true
-        # 1: The Gripper is close enough to the cube
-        # 2: The Gripper is closing 
-        # is_near_red_cube = dist_eef_from_red_cube < 0.08                                # Is it within 8 cm
-        # is_gripper_closed = finger > 0.3                                                # Is it grasping
-        # grasp_reward = (is_near_red_cube & is_gripper_closed).float() * 2.0
+        # ------ Stage 2: Grasping -------------------------
+        grasp_reward = is_gripper_close_enough.float() * gripper_close_weight * 2.0
         
-        # Above code provides too binary reward style, we need somthing continous
+        # ------ Stage 3: Lifting --------------------------
+        LIFT_TARGET = 0.1
         
-        # PENALTY DID NOT WORK – SAD :(
-        # Add Penalty if the gripper closes before reaching the cube
-        # Training notices closed gripper by the time it reaches the cube 
-        # gripper_early_close_penalty = ((dist_eef_from_red_cube > 0.06).float() * gripper_close_weight * -0.5)
-        
-        # Now we combine i.e reward high only when both are true simultaneously
-        grasp_attempt = is_gripper_close_enough.float() * gripper_close_weight * 2.0
-
-        # Give it a reward if its able to hold the cube 
-        holding_reward = is_gripper_close_enough * gripper_close_weight * red_cube_height * 40.0
-        
-        # Lifting Bonus 
-        lifting_bonus = is_gripper_close_enough * gripper_close_weight * (red_cube_height > 0.01) * 5.0
-        
-        # Real cost for closing while not in range — sized to actually beat the old exploit
-        premature_close_penalty = (~is_gripper_close_enough).float() * gripper_close_weight * -1.0
-
-        # Add up all the rewards
-        # grasp_reward = grasp_attempt + holding_reward + lifting_bonus       
-        grasp_reward = grasp_attempt + premature_close_penalty + holding_reward + lifting_bonus
-
-        # -------- Stage 3: Lifting ----------------------
-        # The Red cube spawns at z=0.88, so we give reward to the robot for lifting it
-        red_cube_spawn_z = 0.88
-        lift_height = ((red_pos[:, 2]) - red_cube_spawn_z).clamp(min=0.0)               # Cannot go negative
-        
-        # Lifting too high penalty
-        threshold_distance = 0.30
-
-        # lift_reward = lift_height * 30
-        lift_reward = lift_height.clamp(max=threshold_distance) * 30.0
-        
-        # -------- Stage 4: Placing ---------------------
-        # Reward given only of the red cube has been lifted ( z > table + 5cm)
-        # Reward added for moving the red cube (XY) to the green cubes (XY) position
-        is_lifted = red_pos[:, 2] > (red_cube_spawn_z + 0.05)
-        dist_to_green = torch.norm(red_pos[:, :2] - green_pos[:, :2], dim=-1)
-        placing_reward = is_lifted.float() * (1.0 - torch.tanh(dist_to_green/0.1)) * 3.0
-        
-        # -------- Stage 5: Success ---------------------
-        # Calculate the full 3D Distance between the cubes 
-        # If the red cube is sitting on the green cube, distance should be ~cube height
-        xy_dist = torch.norm(red_pos[:, :2] - green_pos[:, :2], dim=-1)
-        z_dist = red_pos[:, 2] - green_pos[:, 2]
-        success = (xy_dist < 0.04) & (z_dist > 0.02) & (z_dist < 0.08)                                   # Stacked
-        success_reward = success.float() * 10.0
+        is_grasped = (is_gripper_close_enough & is_gripper_closed).float()
+        lift_progress = torch.clamp(red_cube_height / LIFT_TARGET, min=0.0, max=1.0)
+        lift_reward = 5.0 * is_grasped * lift_progress
+        lift_penalty = -2.0 * (red_cube_height > LIFT_TARGET).float()
         
         # Additional Rewards
         # 1. Introduce a time penalty, a small penalty to incentivise the robot to be fast
@@ -332,8 +296,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
             "reach": reach_reward,
             "grasp": grasp_reward,
             "lift": lift_reward,
-            "place": placing_reward,
-            "success": success_reward
+            "lift_penalty": lift_penalty
         }
 
         # Return all the rewards
@@ -345,8 +308,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
                 f"Reach={reach_reward.mean():.3f} | "
                 f"Grasp={grasp_reward.mean():.3f} | "
                 f"Lift={lift_reward.mean():.3f} | "
-                f"Place={placing_reward.mean():.3f} | "
-                f"Success={success_reward.mean():.3f} | "
+                f"Lift Penalty={lift_penalty.mean():.3f} | "
                 f"Total={total_rewards.mean().item():.3f}"
             )
             
