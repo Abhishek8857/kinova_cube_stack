@@ -13,11 +13,11 @@ from . import agents
 
 
 gym.register(
-    id="KinovaCubeStack-Balance-Cartpole-Direct",
-    entry_point=f"{__name__}.env:BalanceEnv",
+    id="cube-stack",
+    entry_point=f"{__name__}.env:KinovaCubeStackEnv",
     disable_env_checker=True,
     kwargs={
-        "env_cfg_entry_point": f"{__name__}.env_cfg:BalanceEnvCfg",
+        "env_cfg_entry_point": f"{__name__}.env_cfg:KinovaCubeStackEnvCfg",
         "default_agent": "skrl",
         "skrl_cfg_entry_point": f"{agents.__name__}:skrl_ppo_cfg.yaml",
     },
