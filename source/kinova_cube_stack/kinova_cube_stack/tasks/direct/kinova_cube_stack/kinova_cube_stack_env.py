@@ -286,6 +286,18 @@ class KinovaCubeStackEnv(DirectRLEnv):
         lift_reward = 5.0 * is_grasped * lift_progress
         lift_penalty = -2.0 * (red_cube_height > LIFT_TARGET).float()
         
+        # ------ Stage 4: Carrying  -------------------------- 
+        cube_distance_xy = torch.norm(red_pos[:, :2] - green_pos[:, :2],dim=-1)
+        carry_gate = (is_gripper_closed & (red_cube_height > 0.04)).float()
+        carry_reward = carry_gate * torch.exp(-5.0 * cube_distance_xy) * 7.0
+        
+        # ------ Stage 5: Placing ----------------------------
+        target = 0.05
+        cube_distance_z = torch.abs((red_pos[:, 2] - green_pos[:, 2]) - target)
+        place_reward = is_gripper_closed * torch.exp(-5.0 * cube_distance_z) * 9.0
+        
+        # ------ Stage 6: Placed and Release -----------------
+        
         # Additional Rewards
         # 1. Introduce a time penalty, a small penalty to incentivise the robot to be fast
         # Without this the robot might stand still and keep on collecting reaching reward forever
@@ -296,7 +308,9 @@ class KinovaCubeStackEnv(DirectRLEnv):
             "reach": reach_reward,
             "grasp": grasp_reward,
             "lift": lift_reward,
-            "lift_penalty": lift_penalty
+            "lift_penalty": lift_penalty,
+            "carry": carry_reward,
+            "place": place_reward
         }
 
         # Return all the rewards
@@ -308,7 +322,9 @@ class KinovaCubeStackEnv(DirectRLEnv):
                 f"Reach={reach_reward.mean():.3f} | "
                 f"Grasp={grasp_reward.mean():.3f} | "
                 f"Lift={lift_reward.mean():.3f} | "
-                f"Lift Penalty={lift_penalty.mean():.3f} | "
+                f"LP={lift_penalty.mean():.3f} | "
+                f"Carry={carry_reward.mean():.3f} | "
+                f"Place={place_reward.mean():.3f} | "
                 f"Total={total_rewards.mean().item():.3f}"
             )
             
