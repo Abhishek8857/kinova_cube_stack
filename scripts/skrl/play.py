@@ -113,7 +113,7 @@ import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
-import stack.tasks  # noqa: F401
+import kinova_cube_stack.tasks  # noqa: F401
 
 # config shortcuts
 if args_cli.agent is None:
@@ -207,8 +207,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
     print(f"[INFO] Loading model checkpoint from: {resume_path}")
     runner.agent.load(resume_path)
     # set agent to evaluation mode
-    runner.agent.set_running_mode("eval")
-
+    for model in runner.agent.models.values():
+        model.eval()
+        
     # reset environment
     obs, _ = env.reset()
     timestep = 0
@@ -218,15 +219,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
 
         # run everything in inference mode
         with torch.inference_mode():
-            # agent stepping
-            outputs = runner.agent.act(obs, timestep=0, timesteps=0)
-            # - multi-agent (deterministic) actions
+            outputs = runner.agent.act(obs, None, timestep=0, timesteps=0)
             if hasattr(env, "possible_agents"):
-                actions = {a: outputs[-1][a].get("mean_actions", outputs[0][a]) for a in env.possible_agents}
-            # - single-agent (deterministic) actions
+                actions = {a: outputs[1][a].get("mean_actions", outputs[0][a]) for a in env.possible_agents}
             else:
-                actions = outputs[-1].get("mean_actions", outputs[0])
-            # env stepping
+                actions, outputs_dict = outputs
+                actions = outputs_dict.get("mean_actions", actions)
             obs, _, _, _, _ = env.step(actions)
         if args_cli.video:
             timestep += 1
@@ -241,7 +239,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
 
     # close the simulator
     env.close()
-
 
 if __name__ == "__main__":
     # run the main function
