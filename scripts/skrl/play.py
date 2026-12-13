@@ -1,4 +1,4 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# Copyright (c) 2022-2025, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -74,13 +74,13 @@ simulation_app = app_launcher.app
 
 """Rest everything follows."""
 
+import gymnasium as gym
 import os
 import random
 import time
-
-import gymnasium as gym
-import skrl
 import torch
+
+import skrl
 from packaging import version
 
 # check for minimum supported skrl version
@@ -105,15 +105,15 @@ from isaaclab.envs import (
     multi_agent_to_single_agent,
 )
 from isaaclab.utils.dict import print_dict
+from isaaclab.utils.pretrained_checkpoint import get_published_pretrained_checkpoint
 
 from isaaclab_rl.skrl import SkrlVecEnvWrapper
-from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_checkpoint
 
 import isaaclab_tasks  # noqa: F401
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
-import kinova_cube_stack.tasks  # noqa: F401
+import stack.tasks  # noqa: F401
 
 # config shortcuts
 if args_cli.agent is None:
@@ -207,9 +207,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
     print(f"[INFO] Loading model checkpoint from: {resume_path}")
     runner.agent.load(resume_path)
     # set agent to evaluation mode
-    for model in runner.agent.models.values():
-        model.eval()
-        
+    runner.agent.set_running_mode("eval")
+
     # reset environment
     obs, _ = env.reset()
     timestep = 0
@@ -219,12 +218,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, expe
 
         # run everything in inference mode
         with torch.inference_mode():
-            outputs = runner.agent.act(obs, None, timestep=0, timesteps=0)
+            # agent stepping
+            outputs = runner.agent.act(obs, timestep=0, timesteps=0)
+            # - multi-agent (deterministic) actions
             if hasattr(env, "possible_agents"):
-                actions = {a: outputs[1][a].get("mean_actions", outputs[0][a]) for a in env.possible_agents}
+                actions = {a: outputs[-1][a].get("mean_actions", outputs[0][a]) for a in env.possible_agents}
+            # - single-agent (deterministic) actions
             else:
-                actions, outputs_dict = outputs
-                actions = outputs_dict.get("mean_actions", actions)
+                actions = outputs[-1].get("mean_actions", outputs[0])
+            # env stepping
             obs, _, _, _, _ = env.step(actions)
         if args_cli.video:
             timestep += 1

@@ -294,9 +294,11 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # ------ Stage 5: Placing ----------------------------
         target = 0.05
         cube_distance_z = torch.abs((red_pos[:, 2] - green_pos[:, 2]) - target)
-        place_reward = is_gripper_closed * torch.exp(-5.0 * cube_distance_z) * 9.0
-        
+        place_reward = (carry_gate * torch.exp(-10.0 * cube_distance_xy) * torch.exp(-20.0 * cube_distance_z) * 9.0)
+                
         # ------ Stage 6: Placed and Release -----------------
+        is_placed = ((cube_distance_xy < 0.04)& (cube_distance_z < 0.02) & (finger < 0.1))
+        release_reward = 10.0 * is_placed.float()
         
         # Additional Rewards
         # 1. Introduce a time penalty, a small penalty to incentivise the robot to be fast
@@ -310,7 +312,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
             "lift": lift_reward,
             "lift_penalty": lift_penalty,
             "carry": carry_reward,
-            "place": place_reward
+            "place": place_reward,
+            "release": release_reward
         }
 
         # Return all the rewards
@@ -325,6 +328,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
                 f"LP={lift_penalty.mean():.3f} | "
                 f"Carry={carry_reward.mean():.3f} | "
                 f"Place={place_reward.mean():.3f} | "
+                f"Release={release_reward.mean():.3f} | "
                 f"Total={total_rewards.mean().item():.3f}"
             )
             
