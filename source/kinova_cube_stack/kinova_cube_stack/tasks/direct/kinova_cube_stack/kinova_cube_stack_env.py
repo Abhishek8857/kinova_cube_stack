@@ -122,6 +122,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         self.actions = actions.clone().clamp(-1.0, 1.0)
         self.delta_joint_pos = self.actions * 0.05
+        self.finger_target = torch.where(self.actions[:, 7] > 0, 0.7854, 0.0)
+
             
     def _apply_action(self) -> None:
         # Get current joint positions
@@ -136,13 +138,14 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         clamped = target_joint_pos.clamp(limits[..., 0], limits[..., 1])
         target_joint_pos = torch.where(has_limits, clamped, target_joint_pos)
-        
+        target_joint_pos[:, 7] = self.finger_target# (N,)
+
         self.robot.set_joint_position_target(
             target_joint_pos,
             joint_ids=self.controlled_joint_ids
         )      
         
-        finger_target = target_joint_pos[:, 7:8]  # (N, 1)
+        finger_target = target_joint_pos[:, 7:8]             # (N, 1)
         mimic_targets = finger_target * self._mimic_ratios.unsqueeze(0)  # (N, 7)
         self.robot.set_joint_position_target(
             mimic_targets,
@@ -230,7 +233,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
         finger = self.robot.data.joint_pos[:, self.finger_id]
         
         # 2. Height of the cubes being manipulated 
-        red_cube_height = (red_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
+        # red_cube_height = (red_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
+        red_cube_height = (red_pos[:, 2] - green_pos[:, 2]).clamp(min=0.0)
         green_cube_height = (green_pos[:, 2] - self.cube_spawn_z).clamp(min=0.0)
          
         # 2.5: Split distance into  XY and Z components  
@@ -249,7 +253,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # is_gripper_close_enough = dist_eef_from_red_cube < 0.02
         is_gripper_close_enough = (xy_dist_to_red < xy_align_thresh) & (z_dist_to_red < z_depth_thresh)
         
-        is_gripper_closed = finger > 0.3     
+        is_gripper_closed = finger > 0.3 
+        is_gripper_open = finger < 0.1
         raw_gripper_fraction = finger / 0.7854
         # finger_joint: 0.0 = Gripper open ; 0.7854 = Gripper Closed
         # raw_proximity = 1.0 - (dist_eef_from_red_cube / 0.02)
@@ -280,15 +285,19 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         # ------ Stage 3: Lifting --------------------------
         LIFT_TARGET = 0.1
+        cube_distance_xy = torch.norm(red_pos[:, :2] - green_pos[:, :2],dim=-1)
         
+        over_target = cube_distance_xy < 0.04
         is_grasped = (is_gripper_close_enough & is_gripper_closed).float()
-        lift_progress = torch.clamp(red_cube_height / LIFT_TARGET, min=0.0, max=1.0)
+        # lift_progress = torch.clamp(red_cube_height / LIFT_TARGET, min=0.0, max=1.0)
+        
+        lift_progress = torch.where(over_target,torch.ones_like(red_cube_height),torch.clamp(red_cube_height / LIFT_TARGET, 0.0, 1.0),)
         lift_reward = 5.0 * is_grasped * lift_progress
         lift_penalty = -2.0 * (red_cube_height > LIFT_TARGET).float()
         
         # ------ Stage 4: Carrying  -------------------------- 
-        cube_distance_xy = torch.norm(red_pos[:, :2] - green_pos[:, :2],dim=-1)
-        carry_gate = (is_gripper_closed & (red_cube_height > 0.04)).float()
+        # carry_gate = (is_gripper_closed & (red_cube_height > 0.04)).float()
+        carry_gate = (is_gripper_closed & ((red_cube_height > 0.03) | over_target)).float()
         carry_reward = carry_gate * torch.exp(-5.0 * cube_distance_xy) * 7.0
         
         # ------ Stage 5: Placing ----------------------------
@@ -298,7 +307,22 @@ class KinovaCubeStackEnv(DirectRLEnv):
                 
         # ------ Stage 6: Placed and Release -----------------
         is_placed = ((cube_distance_xy < 0.04)& (cube_distance_z < 0.02) & (finger < 0.1))
-        release_reward = 10.0 * is_placed.float()
+        # placement_quality = (torch.exp(-10.0 * cube_distance_xy) * torch.exp(-20.0 * cube_distance_z))
+        
+        # release_reward = 30.0 * is_placed.float()     
+               
+        on_target = (cube_distance_xy < 0.03) & (cube_distance_z < 0.015)
+        open_frac = 1.0 - torch.clamp(finger / 0.35, 0.0, 1.0)
+
+        # 24 beats holding (about 23 at most), and opening adds up to 10 more
+        release_reward = on_target.float() * (24.0 + 10.0 * open_frac)
+
+        # turn off the holding rewards once on target
+        off_target = (~on_target).float()
+        grasp_reward = grasp_reward * off_target
+        lift_reward = lift_reward * off_target
+        carry_reward = carry_reward * off_target
+        place_reward = place_reward * off_target
         
         # Additional Rewards
         # 1. Introduce a time penalty, a small penalty to incentivise the robot to be fast
@@ -319,29 +343,40 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Return all the rewards
         total_rewards = sum(rewards.values()) + time_penalty
         
+        self.extras["log"] = {f"reward/{k}": v.mean() for k, v in rewards.items()}
+        self.extras["log"]["stacked"] = (on_target & (finger < 0.1)).float().mean()
+        
         if self.common_step_counter % 1000 == 0:
-            print(
-                f"\n[STEP {self.common_step_counter:>6}] "
-                f"Reach={reach_reward.mean():.3f} | "
-                f"Grasp={grasp_reward.mean():.3f} | "
-                f"Lift={lift_reward.mean():.3f} | "
-                f"LP={lift_penalty.mean():.3f} | "
-                f"Carry={carry_reward.mean():.3f} | "
-                f"Place={place_reward.mean():.3f} | "
-                f"Release={release_reward.mean():.3f} | "
-                f"Total={total_rewards.mean().item():.3f}"
-            )
-            
+            # Highest value each reward can reach per step, used to scale the bars
+            max_rewards = {"reach": 1.0, "grasp": 2.0, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 34.0}
+            line = "-" * 46
+            rows = [f"\n{line}", f" STEP {self.common_step_counter}", line]
+            for name, value in rewards.items():
+                mean = value.mean().item()
+                row = f" {name:<13}{mean:>8.3f}"
+                if name in max_rewards:
+                    frac = min(max(mean / max_rewards[name], 0.0), 1.0)
+                    row += f"  {'█' * round(frac * 10):░<10} {frac:>5.0%}"
+                rows.append(row)
+            stacked = self.extras["log"]["stacked"].item()
+            rows += [
+                line,
+                f" {'TOTAL':<13}{total_rewards.mean().item():>8.3f}",
+                f" {'STACKED':<13}{stacked:>8.1%}  of envs",
+                line,
+            ]
+            print("\n".join(rows))
+
         # print(f"[INFO] Reward Collected: f{total_rewards}")
         return total_rewards         
     
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         # Time out
         time_out = self.episode_length_buf >= self.max_episode_length - 1
-
+        arm_ids = self._arm_joint_ids[:7]
         # Terminate if any joint goes out of safe range
-        joint_pos = self.robot.data.joint_pos[:, self._arm_joint_ids]
-        limits = self.robot.data.soft_joint_pos_limits[:, self._arm_joint_ids, :]
+        joint_pos = self.robot.data.joint_pos[:, arm_ids]
+        limits = self.robot.data.soft_joint_pos_limits[:, arm_ids, :]
 
         joint_out_of_range = (
             (joint_pos < limits[..., 0]) | (joint_pos > limits[..., 1])
@@ -354,12 +389,14 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Terminate on success
         red_pos = self.red_cube.data.root_pos_w - self.scene.env_origins
         green_pos = self.green_cube.data.root_pos_w - self.scene.env_origins
-        
+        finger = self.robot.data.joint_pos[:, self.finger_id]
+        gripper_open = finger < 0.1
+
         xy_dist = torch.norm(red_pos[:, :2] - green_pos[:, :2], dim=-1)
         z_dist = red_pos[:, 2] - green_pos[:, 2]
-        success = (xy_dist < 0.04) & (z_dist > 0.02) & (z_dist < 0.08)     
-
-        terminated = joint_out_of_range | red_cube_fell | green_cube_fell | success
+        success = (xy_dist < 0.04) & (z_dist > 0.02) & (z_dist < 0.08) & gripper_open
+        
+        terminated = joint_out_of_range | red_cube_fell | green_cube_fell
         
         return terminated, time_out
 

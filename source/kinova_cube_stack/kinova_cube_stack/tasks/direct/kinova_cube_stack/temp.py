@@ -109,10 +109,10 @@ import torch
 # # print(f"dim=1 (per timestep): {norm_middle}") # (4, 3)
 # # print(f"dim=0 (per feature): {norm_first}")   # (10, 3)
 
-# a = 5
-# b = 123
+a = 5
+b = 123
 
-a = torch.tensor([0.1829, 0.1876, -0.1432, -0.2302])
+# a = torch.tensor([0.1829, 0.1876, -0.1432, -0.2302])
 
 print(a)
-print(a.clamp(min=-0.1, max=0.1))
+print((a > b).float())
