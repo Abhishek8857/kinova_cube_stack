@@ -14,7 +14,7 @@ from isaaclab.sensors import Camera
 from isaaclab.assets import Articulation, RigidObject
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sim.spawners.from_files import GroundPlaneCfg, spawn_ground_plane
-from isaaclab.utils.math import sample_uniform, quat_apply
+from isaaclab.utils.math import matrix_from_quat, quat_apply, sample_uniform
 
 from .kinova_cube_stack_env_cfg import KinovaCubeStackEnvCfg
 
@@ -44,7 +44,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
             device=self.device
         )
         self._actions = torch.zeros(self.num_envs, 8, device=self.device)
-        self.delta_joint_pos = torch.zeros(self.num_envs, 8, device=self.device)
+        self.arm_target = self.robot.data.default_joint_pos[:, self.arm_joint_ids].clone()
         
         # We Need to add offset to the tool as we cant select the end_effector_link as measuring point
         self.tcp_offset = torch.tensor([0.0, 0.0, 0.15], device=self.device)
@@ -121,24 +121,20 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Without this the robot would violently snap and move to extreme positions
         
         self.actions = actions.clone().clamp(-1.0, 1.0)
-        self.delta_joint_pos = self.actions * 0.05
         self.finger_target = torch.where(self.actions[:, 7] > 0, 0.7854, 0.0)
 
-            
+        # Move the stored target instead of the measured position, so the arm holds its pose
+        # when the action is zero instead of slowly sagging under gravity
+        arm_pos = self.robot.data.joint_pos[:, self.arm_joint_ids]
+        limits = self.robot.data.soft_joint_pos_limits[:, self.arm_joint_ids, :]
+        target = self.arm_target + self.actions[:, :7] * self.cfg.arm_action_scale
+
+        # Do not let the target run far ahead of the arm, e.g. when it pushes against the table
+        target = target.clamp(arm_pos - self.cfg.max_target_lead, arm_pos + self.cfg.max_target_lead)
+        self.arm_target = target.clamp(limits[..., 0], limits[..., 1])
+
     def _apply_action(self) -> None:
-        # Get current joint positions
-        current_joint_pos = self.robot.data.joint_pos[:, self.controlled_joint_ids]
-        
-        # Add delta
-        target_joint_pos = current_joint_pos + self.delta_joint_pos
-        
-        # Clamp to soft limits (only for joints that have limits)
-        limits = self.robot.data.soft_joint_pos_limits[:, self.controlled_joint_ids, :]
-        has_limits = torch.isfinite(limits).all(dim=-1)  # (N, 8) bool
-        
-        clamped = target_joint_pos.clamp(limits[..., 0], limits[..., 1])
-        target_joint_pos = torch.where(has_limits, clamped, target_joint_pos)
-        target_joint_pos[:, 7] = self.finger_target# (N,)
+        target_joint_pos = torch.cat([self.arm_target, self.finger_target.unsqueeze(-1)], dim=-1)  # (N, 8)
 
         self.robot.set_joint_position_target(
             target_joint_pos,
@@ -280,8 +276,20 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Trying this now 
         reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3))
         
+        # ------ Alignment: gripper pointing down and cube lying flat ------
+        # Without this the robot holds the cube tilted, and it falls when released
+        eef_rot = matrix_from_quat(self.robot.data.body_quat_w[:, self.eef_id, :])
+        red_rot = matrix_from_quat(self.red_cube.data.root_quat_w)
+        # 0 deg: 1.0 ; 20 deg: 0.78 ; 45 deg: 0.25
+        gripper_down = (-eef_rot[:, 2, 2]).clamp(0.0, 1.0) ** 4
+        # Cosine of the cube tilt. Any face can point up, so take the best one
+        cube_up = red_rot[:, 2, :].abs().max(dim=-1).values
+        # 0 deg: 1.0 ; 45 deg: 0.0
+        cube_flat = ((cube_up - 0.7071) / (1.0 - 0.7071)).clamp(0.0, 1.0)
+        alignment = gripper_down * cube_flat
+
         # ------ Stage 2: Grasping -------------------------
-        grasp_reward = is_gripper_close_enough.float() * gripper_close_weight * 2.0
+        grasp_reward = is_gripper_close_enough.float() * gripper_close_weight * 2.0 * alignment
         
         # ------ Stage 3: Lifting --------------------------
         LIFT_TARGET = 0.1
@@ -292,18 +300,18 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # lift_progress = torch.clamp(red_cube_height / LIFT_TARGET, min=0.0, max=1.0)
         
         lift_progress = torch.where(over_target,torch.ones_like(red_cube_height),torch.clamp(red_cube_height / LIFT_TARGET, 0.0, 1.0),)
-        lift_reward = 5.0 * is_grasped * lift_progress
+        lift_reward = 5.0 * is_grasped * lift_progress * alignment
         lift_penalty = -2.0 * (red_cube_height > LIFT_TARGET).float()
         
         # ------ Stage 4: Carrying  -------------------------- 
         # carry_gate = (is_gripper_closed & (red_cube_height > 0.04)).float()
         carry_gate = (is_gripper_closed & ((red_cube_height > 0.03) | over_target)).float()
-        carry_reward = carry_gate * torch.exp(-5.0 * cube_distance_xy) * 7.0
+        carry_reward = carry_gate * torch.exp(-5.0 * cube_distance_xy) * 7.0 * alignment
         
         # ------ Stage 5: Placing ----------------------------
-        target = 0.05
+        target = 0.047
         cube_distance_z = torch.abs((red_pos[:, 2] - green_pos[:, 2]) - target)
-        place_reward = (carry_gate * torch.exp(-10.0 * cube_distance_xy) * torch.exp(-20.0 * cube_distance_z) * 9.0)
+        place_reward = (carry_gate * torch.exp(-10.0 * cube_distance_xy) * torch.exp(-20.0 * cube_distance_z) * 9.0 * alignment)
                 
         # ------ Stage 6: Placed and Release -----------------
         is_placed = ((cube_distance_xy < 0.04)& (cube_distance_z < 0.02) & (finger < 0.1))
@@ -311,11 +319,12 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         # release_reward = 30.0 * is_placed.float()     
                
-        on_target = (cube_distance_xy < 0.03) & (cube_distance_z < 0.015)
+        # cube_up > 0.98 means the cube is tilted by less than about 11 deg
+        on_target = (cube_distance_xy < 0.02) & (cube_distance_z < 0.006) & (cube_up > 0.98)
         open_frac = 1.0 - torch.clamp(finger / 0.35, 0.0, 1.0)
 
         # 24 beats holding (about 23 at most), and opening adds up to 10 more
-        release_reward = on_target.float() * (24.0 + 10.0 * open_frac)
+        release_reward = on_target.float() * (24.0 + 30.0 * open_frac)
 
         # turn off the holding rewards once on target
         off_target = (~on_target).float()
@@ -344,11 +353,12 @@ class KinovaCubeStackEnv(DirectRLEnv):
         total_rewards = sum(rewards.values()) + time_penalty
         
         self.extras["log"] = {f"reward/{k}": v.mean() for k, v in rewards.items()}
+        self.extras["log"]["gripper_tilt_deg"] = torch.rad2deg(torch.acos((-eef_rot[:, 2, 2]).clamp(-1.0, 1.0))).mean()
         self.extras["log"]["stacked"] = (on_target & (finger < 0.1)).float().mean()
         
         if self.common_step_counter % 1000 == 0:
             # Highest value each reward can reach per step, used to scale the bars
-            max_rewards = {"reach": 1.0, "grasp": 2.0, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 34.0}
+            max_rewards = {"reach": 1.0, "grasp": 2.0, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 54.0}
             line = "-" * 46
             rows = [f"\n{line}", f" STEP {self.common_step_counter}", line]
             for name, value in rewards.items():
@@ -378,8 +388,11 @@ class KinovaCubeStackEnv(DirectRLEnv):
         joint_pos = self.robot.data.joint_pos[:, arm_ids]
         limits = self.robot.data.soft_joint_pos_limits[:, arm_ids, :]
 
+        # Needed to reset robots whose physics became unstable, otherwise rewards turn into NaN
+        # The margin (rad) stops tiny overshoots from ending the episode
+        margin = 0.1
         joint_out_of_range = (
-            (joint_pos < limits[..., 0]) | (joint_pos > limits[..., 1])
+            (joint_pos < limits[..., 0] - margin) | (joint_pos > limits[..., 1] + margin)
         ).any(dim=-1)
 
         # Terminate if either cube falls off the table
@@ -408,7 +421,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.robot.write_joint_state_to_sim(joint_pos, joint_vel, env_ids=env_ids)
         
         self.robot.set_joint_position_target(joint_pos, env_ids=env_ids)
-        self.delta_joint_pos[env_ids] = 0.0 
+        self.arm_target[env_ids] = joint_pos[:, self.arm_joint_ids]
     
         root_state = self.robot.data.default_root_state[env_ids].clone()        
         root_state[:, :3] += self.scene.env_origins[env_ids]

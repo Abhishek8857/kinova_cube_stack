@@ -25,6 +25,10 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     action_space: int = 8 # For joint space
     observation_space: int = 47
     state_space: int = 0
+
+    # Arm control
+    arm_action_scale: float = 0.02   # Max change of the joint target per step (rad)
+    max_target_lead: float = 0.2     # Max distance between joint target and actual joint (rad)
     
     # Simulation
     sim: SimulationCfg = SimulationCfg(dt=1/120, render_interval=decimation)
@@ -43,13 +47,14 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
         init_state=ArticulationCfg.InitialStateCfg(
             pos=(0.0, 0.0, 0.82), 
             rot=(1.0, 0.0, 0.0, 0.0), 
+            # Start pose: gripper above the table, pointing straight down
             joint_pos={
                 "joint_1": 0.0,
-                "joint_2": -0.7650,
+                "joint_2": 0.287,
                 "joint_3": 3.14,
-                "joint_4": -2.13,
+                "joint_4": -1.749,
                 "joint_5": 0.0,
-                "joint_6": -1.2,
+                "joint_6": -1.105,
                 "joint_7": 1.55,
                 "finger_joint": 0.0,
                 "right_outer_knuckle_joint":        0.0,
