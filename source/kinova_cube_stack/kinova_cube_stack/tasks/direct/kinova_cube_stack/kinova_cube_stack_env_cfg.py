@@ -43,6 +43,17 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     # Learning to release: some episodes start with the cube already placed and the fingers partly open
     placed_start_prob: float = 0.3      # Fraction of episodes, set to 0.0 to always start normally
     placed_buffer_size: int = 2048      # Number of placed states to remember
+
+    # End the episode once the cube stayed stacked and released this long, so robots spend their time on new attempts
+    success_hold_steps: int = 120       # Steps, 120 = 2 s. Set to 0 to keep going until the time is up
+
+    # Fixed move-up after the policy let go of a stacked cube: straight up, then stop
+    # Keep it off for training, play.py turns it on
+    fixed_move_up: bool = False
+    move_up_delay_steps: int = 15       # Stacked and released this long before moving (steps, 15 = 0.25 s)
+    move_up_height: float = 0.10        # Stop this far above the red cube (m)
+    move_up_speed: float = 0.0015       # Per step (m), 0.0015 = 9 cm/s
+    move_up_max_steps: int = 200        # Never move longer than this (steps)
     
     # Simulation
     sim: SimulationCfg = SimulationCfg(dt=1/120, render_interval=decimation)

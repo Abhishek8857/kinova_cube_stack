@@ -54,6 +54,12 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.placed_start = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.placed_buffer = torch.zeros(self.cfg.placed_buffer_size, self.robot.num_joints + 7 + 14, device=self.device)
         self.placed_count = 0
+
+        # How long each cube has been stacked and released, and the result of the last 1000 normal attempts
+        self.stacked_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.move_up_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.attempt_results = torch.zeros(1000, device=self.device)
+        self.attempt_count = 0
         
         
         # We Need to add offset to the tool as we cant select the end_effector_link as measuring point
@@ -131,6 +137,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Without this the robot would violently snap and move to extreme positions
         
         self.actions = actions.clone().clamp(-1.0, 1.0)
+        if self.cfg.fixed_move_up:
+            self._apply_fixed_move_up()
 
         # positive action closes the gripper gently (0.43), otherwise it opens
         self.finger_target = torch.where(self.actions[:, 7] > 0, self.cfg.gripper_closed_pos, 0.0)
@@ -144,6 +152,30 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Do not let the target run far ahead of the arm, e.g. when it pushes against the table
         target = target.clamp(arm_pos - self.cfg.max_target_lead, arm_pos + self.cfg.max_target_lead)
         self.arm_target = target.clamp(limits[..., 0], limits[..., 1])
+
+    def _apply_fixed_move_up(self):
+        # Starts once the policy has let go of a stacked cube, then replaces the policy until the episode ends
+        start = self.stacked_steps >= self.cfg.move_up_delay_steps
+        self.move_up_steps = torch.where(start | (self.move_up_steps > 0), self.move_up_steps + 1, 0)
+        active = self.move_up_steps > 0
+        if not active.any():
+            return
+
+        # Go up until the gripper is high enough, then hold still
+        height = self.get_tcp_pos()[:, 2] - self.red_cube.data.root_pos_w[:, 2]
+        go_up = (height < self.cfg.move_up_height) & (self.move_up_steps < self.cfg.move_up_max_steps)
+        motion = torch.zeros(self.num_envs, 6, 1, device=self.device)
+        motion[:, 2, 0] = go_up.float() * self.cfg.move_up_speed
+
+        # Joint changes that move the gripper straight up without tilting it (damped least squares)
+        # The robot base is fixed, so the Jacobian has no entry for the base link
+        jacobian = self.robot.root_physx_view.get_jacobians()[:, self.eef_id - 1, :, self.arm_joint_ids]
+        jacobian_t = jacobian.transpose(1, 2)
+        damping = 1e-3 * torch.eye(6, device=self.device)
+        joint_delta = (jacobian_t @ torch.linalg.solve(jacobian @ jacobian_t + damping, motion)).squeeze(-1)
+
+        self.actions[active, :7] = (joint_delta / self.cfg.arm_action_scale).clamp(-1.0, 1.0)[active]
+        self.actions[active, 7] = -1.0  # Keep the gripper open
 
     def _apply_action(self) -> None:
         target_joint_pos = torch.cat([self.arm_target, self.finger_target.unsqueeze(-1)], dim=-1)  # (N, 8)
@@ -375,6 +407,10 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.extras["log"]["gripper_tilt_deg"] = torch.rad2deg(torch.acos((-eef_rot[:, 2, 2]).clamp(-1.0, 1.0))).mean()
         self.extras["log"]["cube_lost"] = self.cube_lost.float().mean()
         # Only count episodes that started normally, the others start with the cube already placed
+        # Share of the last 1000 normal attempts that ended with a stacked cube
+        attempts = min(self.attempt_count, len(self.attempt_results))
+        if attempts > 0:
+            self.extras["log"]["success_rate"] = self.attempt_results[:attempts].mean()
         is_stacked = (on_target & (finger < 0.1)).float()
         normal = (~self.placed_start).float()
         self.extras["log"]["stacked"] = (is_stacked * normal).sum() / normal.sum().clamp(min=1.0)
@@ -445,6 +481,23 @@ class KinovaCubeStackEnv(DirectRLEnv):
 
         terminated = joint_out_of_range | red_cube_fell | green_cube_fell | self.cube_lost
         
+        # End the episode when the cube stayed stacked. This counts as a time-out and not as a failure,
+        # so the expected future reward is still added
+        cube_up = matrix_from_quat(self.red_cube.data.root_quat_w)[:, 2, :].abs().max(dim=-1).values
+        is_stacked = (xy_dist < 0.02) & (torch.abs(z_dist - 0.047) < 0.006) & (cube_up > 0.98) & gripper_open
+        self.stacked_steps = torch.where(is_stacked, self.stacked_steps + 1, 0)
+        if self.cfg.success_hold_steps > 0:
+            time_out = time_out | (self.stacked_steps >= self.cfg.success_hold_steps)
+        time_out = time_out & ~terminated
+
+        # Remember how each normal attempt ended
+        ended = (terminated | time_out) & ~self.placed_start
+        results = (is_stacked & ~terminated)[ended].float()
+        if len(results) > 0:
+            slots = (self.attempt_count + torch.arange(len(results), device=self.device)) % len(self.attempt_results)
+            self.attempt_results[slots] = results
+            self.attempt_count += len(results)
+
         return terminated, time_out
     
     def _save_placed_states(self, mask: torch.Tensor):
@@ -526,6 +579,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Start some episodes with the cube already placed, so the policy learns to open and stay still
         env_ids = torch.as_tensor(env_ids, device=self.device)
         self.placed_start[env_ids] = False
+        self.stacked_steps[env_ids] = 0
+        self.move_up_steps[env_ids] = 0
         if self.placed_count > 0 and self.cfg.placed_start_prob > 0.0:
             chosen = env_ids[torch.rand(len(env_ids), device=self.device) < self.cfg.placed_start_prob]
             if len(chosen) > 0:
