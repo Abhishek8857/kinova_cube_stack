@@ -45,6 +45,16 @@ class KinovaCubeStackEnv(DirectRLEnv):
         )
         self._actions = torch.zeros(self.num_envs, 8, device=self.device)
         self.arm_target = self.robot.data.default_joint_pos[:, self.arm_joint_ids].clone()
+        self.finger_target = self.robot.data.default_joint_pos[:, self.finger_id].clone()
+        self.cube_lost = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        
+
+        # Placed states reached by the policy itself, used as start states to learn the release
+        # Each row: joint positions, arm target, red cube pose, green cube pose (poses relative to the env)
+        self.placed_start = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.placed_buffer = torch.zeros(self.cfg.placed_buffer_size, self.robot.num_joints + 7 + 14, device=self.device)
+        self.placed_count = 0
+        
         
         # We Need to add offset to the tool as we cant select the end_effector_link as measuring point
         self.tcp_offset = torch.tensor([0.0, 0.0, 0.15], device=self.device)
@@ -121,7 +131,9 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # Without this the robot would violently snap and move to extreme positions
         
         self.actions = actions.clone().clamp(-1.0, 1.0)
-        self.finger_target = torch.where(self.actions[:, 7] > 0, 0.7854, 0.0)
+
+        # positive action closes the gripper gently (0.43), otherwise it opens
+        self.finger_target = torch.where(self.actions[:, 7] > 0, self.cfg.gripper_closed_pos, 0.0)
 
         # Move the stored target instead of the measured position, so the arm holds its pose
         # when the action is zero instead of slowly sagging under gravity
@@ -201,7 +213,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         joint_vel = self.robot.data.joint_vel[:, self._arm_joint_ids]                     # Shape: (N, 8)
         
         # ---- Now we stack everything into one flat vector per environment ----
-        # Final shape (N, 25)
+        # Final shape (N, 48)
         obs = torch.cat([
             red_cube_pos,       # Red Cube Position
             red_cube_rot,       # Red Cube Rotation
@@ -214,7 +226,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
             green_cube_to_eef,  # Distance from green cube to end effector
             red_to_green_cube,  # Distance from red to green cube
             joint_pos,          # Joint positions of the robot
-            joint_vel           # Joint Velocities 
+            joint_vel,          # Joint Velocities 
+            self.finger_target.unsqueeze(-1)  # Finger target: how hard the gripper squeezes when blocked by the cube
         ], dim=-1)
 
         return {"policy": obs}
@@ -321,11 +334,17 @@ class KinovaCubeStackEnv(DirectRLEnv):
                
         # cube_up > 0.98 means the cube is tilted by less than about 11 deg
         on_target = (cube_distance_xy < 0.02) & (cube_distance_z < 0.006) & (cube_up > 0.98)
-        open_frac = 1.0 - torch.clamp(finger / 0.35, 0.0, 1.0)
+        # The fingers hold the cube at about 0.40, so opening pays from the very first step
+        open_frac = 1.0 - torch.clamp(finger / 0.40, 0.0, 1.0)
 
-        # 24 beats holding (about 23 at most), and opening adds up to 10 more
-        release_reward = on_target.float() * (24.0 + 30.0 * open_frac)
+        # Holding pays 24. Letting go is risky, so it pays much more, most when the arm keeps still
+        arm_still = torch.exp(-0.5 * torch.sum(self.actions[:, :7] ** 2, dim=-1))
+        release_reward = on_target.float() * (24.0 + 120.0 * open_frac * arm_still)
 
+        # Remember placed states that are still held
+        if self.cfg.placed_start_prob > 0.0 and self.common_step_counter % 10 == 0:
+            self._save_placed_states(on_target & (finger > 0.35) & ~self.placed_start)
+            
         # turn off the holding rewards once on target
         off_target = (~on_target).float()
         grasp_reward = grasp_reward * off_target
@@ -354,11 +373,16 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         self.extras["log"] = {f"reward/{k}": v.mean() for k, v in rewards.items()}
         self.extras["log"]["gripper_tilt_deg"] = torch.rad2deg(torch.acos((-eef_rot[:, 2, 2]).clamp(-1.0, 1.0))).mean()
-        self.extras["log"]["stacked"] = (on_target & (finger < 0.1)).float().mean()
-        
+        self.extras["log"]["cube_lost"] = self.cube_lost.float().mean()
+        # Only count episodes that started normally, the others start with the cube already placed
+        is_stacked = (on_target & (finger < 0.1)).float()
+        normal = (~self.placed_start).float()
+        self.extras["log"]["stacked"] = (is_stacked * normal).sum() / normal.sum().clamp(min=1.0)
+        self.extras["log"]["stacked_placed_start"] = (is_stacked * (1.0 - normal)).sum() / (1.0 - normal).sum().clamp(min=1.0)
+                
         if self.common_step_counter % 1000 == 0:
             # Highest value each reward can reach per step, used to scale the bars
-            max_rewards = {"reach": 1.0, "grasp": 2.0, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 54.0}
+            max_rewards = {"reach": 1.0, "grasp": 2.0, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 144.0}
             line = "-" * 46
             rows = [f"\n{line}", f" STEP {self.common_step_counter}", line]
             for name, value in rewards.items():
@@ -409,9 +433,57 @@ class KinovaCubeStackEnv(DirectRLEnv):
         z_dist = red_pos[:, 2] - green_pos[:, 2]
         success = (xy_dist < 0.04) & (z_dist > 0.02) & (z_dist < 0.08) & gripper_open
         
-        terminated = joint_out_of_range | red_cube_fell | green_cube_fell
+        # Terminate if the red cube is lost, the robot almost never goes back for it
+        # A cube resting on the green one is not lost, so the gripper may move away after stacking
+        on_green = (xy_dist < 0.04) & (z_dist > 0.03) & (z_dist < 0.06)
+        eef_dist = torch.norm(self.get_tcp_pos() - self.red_cube.data.root_pos_w, dim=-1)
+        self.cube_lost = (
+            (self.episode_length_buf > self.cfg.lost_cube_grace_steps)
+            & (eef_dist > self.cfg.lost_cube_distance)
+            & ~on_green
+        )
+
+        terminated = joint_out_of_range | red_cube_fell | green_cube_fell | self.cube_lost
         
         return terminated, time_out
+    
+    def _save_placed_states(self, mask: torch.Tensor):
+        ids = mask.nonzero(as_tuple=False).squeeze(-1)
+        if len(ids) == 0:
+            return
+        ids = ids[torch.randperm(len(ids), device=self.device)[:64]]
+        red_pose = self.red_cube.data.root_pose_w[ids].clone()
+        green_pose = self.green_cube.data.root_pose_w[ids].clone()
+        red_pose[:, :3] -= self.scene.env_origins[ids]
+        green_pose[:, :3] -= self.scene.env_origins[ids]
+        rows = torch.cat([self.robot.data.joint_pos[ids], self.arm_target[ids], red_pose, green_pose], dim=-1)
+        # Overwrite the oldest states when the buffer is full
+        slots = (self.placed_count + torch.arange(len(ids), device=self.device)) % self.cfg.placed_buffer_size
+        self.placed_buffer[slots] = rows
+        self.placed_count += len(ids)
+
+    def _start_from_placed_states(self, env_ids: torch.Tensor):
+        available = min(self.placed_count, self.cfg.placed_buffer_size)
+        rows = self.placed_buffer[torch.randint(available, (len(env_ids),), device=self.device)]
+        n = self.robot.num_joints
+        joint_pos, arm_target, red_pose, green_pose = rows.split([n, 7, 7, 7], dim=-1)
+
+        # Random finger opening between fully open and gripping
+        joint_pos = joint_pos.clone()
+        finger = sample_uniform(0.0, 0.40, (len(env_ids), 1), device=self.device)
+        joint_pos[:, self.finger_joint_id] = finger
+        joint_pos[:, self._mimic_joint_ids] = finger * self._mimic_ratios.unsqueeze(0)
+
+        self.robot.write_joint_state_to_sim(joint_pos, torch.zeros_like(joint_pos), env_ids=env_ids)
+        self.robot.set_joint_position_target(joint_pos, env_ids=env_ids)
+        self.arm_target[env_ids] = arm_target
+        self.finger_target[env_ids] = finger.squeeze(-1)
+
+        for obj, pose in ((self.red_cube, red_pose), (self.green_cube, green_pose)):
+            pose = pose.clone()
+            pose[:, :3] += self.scene.env_origins[env_ids]
+            obj.write_root_pose_to_sim(pose, env_ids=env_ids)
+            obj.write_root_velocity_to_sim(torch.zeros(len(env_ids), 6, device=self.device), env_ids=env_ids)
 
     def _reset_idx(self, env_ids: Sequence[int] | None):
         super()._reset_idx(env_ids)
@@ -422,6 +494,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         
         self.robot.set_joint_position_target(joint_pos, env_ids=env_ids)
         self.arm_target[env_ids] = joint_pos[:, self.arm_joint_ids]
+        self.finger_target[env_ids] = joint_pos[:, self.finger_id]
     
         root_state = self.robot.data.default_root_state[env_ids].clone()        
         root_state[:, :3] += self.scene.env_origins[env_ids]
@@ -446,8 +519,17 @@ class KinovaCubeStackEnv(DirectRLEnv):
         green_cube_pos = self.green_cube.data.root_pose_w[env_ids]
         
         dist = torch.norm(red_cube_pos - green_cube_pos, dim=-1)
+        
         if (dist < 0.06).any():
             print(f"[WARNING] Cubes spawned too close! min dist={dist.min():.3f}m")
 
-
+        # Start some episodes with the cube already placed, so the policy learns to open and stay still
+        env_ids = torch.as_tensor(env_ids, device=self.device)
+        self.placed_start[env_ids] = False
+        if self.placed_count > 0 and self.cfg.placed_start_prob > 0.0:
+            chosen = env_ids[torch.rand(len(env_ids), device=self.device) < self.cfg.placed_start_prob]
+            if len(chosen) > 0:
+                self.placed_start[chosen] = True
+                self._start_from_placed_states(chosen)  
+                
 

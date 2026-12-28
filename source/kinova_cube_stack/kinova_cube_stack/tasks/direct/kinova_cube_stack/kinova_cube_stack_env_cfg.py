@@ -23,12 +23,26 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     
     # Spaces
     action_space: int = 8 # For joint space
-    observation_space: int = 47
+    observation_space: int = 48
     state_space: int = 0
 
     # Arm control
     arm_action_scale: float = 0.02   # Max change of the joint target per step (rad)
     max_target_lead: float = 0.2     # Max distance between joint target and actual joint (rad)
+
+    # Gripper control
+    gripper_action_scale: float = 0.05  # Max change of the finger target per step (rad), about 9 steps to close
+    # Highest finger target (rad), 0.0 = open. The cube stops the fingers at about 0.40, so 0.43 is a light squeeze
+    # Do not raise it to the real limit (0.7854): the simulated gripper becomes unstable and throws the cube
+    gripper_closed_pos: float = 0.43
+
+    # End the episode when the red cube is lost
+    lost_cube_distance: float = 0.15    # Gripper further than this from the red cube (m)
+    lost_cube_grace_steps: int = 120    # Time to reach the cube first (steps, 120 = 2 s)
+    
+    # Learning to release: some episodes start with the cube already placed and the fingers partly open
+    placed_start_prob: float = 0.3      # Fraction of episodes, set to 0.0 to always start normally
+    placed_buffer_size: int = 2048      # Number of placed states to remember
     
     # Simulation
     sim: SimulationCfg = SimulationCfg(dt=1/120, render_interval=decimation)
