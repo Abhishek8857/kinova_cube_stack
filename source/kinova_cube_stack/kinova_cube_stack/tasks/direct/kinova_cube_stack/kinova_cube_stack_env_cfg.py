@@ -44,6 +44,14 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     placed_start_prob: float = 0.3      # Fraction of episodes, set to 0.0 to always start normally
     placed_buffer_size: int = 2048      # Number of placed states to remember
 
+    # Learning to release: once enough robots line up the cube but almost none let go, train.py makes the gripper
+    # explore again, because by then the policy is so sure about "closed" that it never tries to open
+    gripper_explore_std: float = 1.0        # New randomness (std) of the gripper action, set to 0.0 to turn this off
+    gripper_explore_signal: float = 1.6     # A stronger average "closed" signal is scaled down to this
+    gripper_explore_lined_up: float = 0.8   # Share of robots that must have the cube in place first
+    gripper_explore_success: float = 0.05   # Only while the success rate is below this
+    gripper_explore_every: int = 15000      # Wait this long before doing it again (steps)
+
     # End the episode once the cube stayed stacked and released this long, so robots spend their time on new attempts
     success_hold_steps: int = 120       # Steps, 120 = 2 s. Set to 0 to keep going until the time is up
 

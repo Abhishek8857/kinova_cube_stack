@@ -73,8 +73,10 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import gymnasium as gym
+import math
 import os
 import random
+import torch
 from datetime import datetime
 
 import omni
@@ -120,6 +122,46 @@ if args_cli.agent is None:
 else:
     agent_cfg_entry_point = args_cli.agent
     algorithm = agent_cfg_entry_point.split("_cfg")[0].split("skrl_")[-1].lower()
+
+
+def add_gripper_exploration(agent, env):
+    """Make the gripper explore again while robots line up the cube but do not let go."""
+    cfg = env.cfg
+    if getattr(cfg, "gripper_explore_std", 0.0) <= 0.0:
+        return
+    policy = agent.policy
+    original_update = agent.update
+    last_step = -cfg.gripper_explore_every
+
+    def update(*args, **kwargs):
+        nonlocal last_step
+        original_update(*args, **kwargs)
+
+        # Wait until enough attempts have ended to know the success rate
+        attempts = min(env.attempt_count, len(env.attempt_results))
+        if attempts < 300 or env.lined_up_rate < cfg.gripper_explore_lined_up:
+            return
+        if env.attempt_results[:attempts].mean() >= cfg.gripper_explore_success:
+            return
+        if env.common_step_counter - last_step < cfg.gripper_explore_every:
+            return
+        last_step = env.common_step_counter
+
+        # Action 7 is the gripper. Only its sign matters, so scaling it down does not change what the policy
+        # does on average, but it lets the randomness reach "open" again
+        signal = float(env.gripper_signal)
+        scale = min(1.0, cfg.gripper_explore_signal / max(signal, 1e-6)) if signal > 0.0 else 1.0
+        old_std = policy.log_std_parameter[7].exp().item()
+        with torch.no_grad():
+            policy.policy_layer.weight[7] *= scale
+            policy.policy_layer.bias[7] *= scale
+            policy.log_std_parameter[7] = math.log(cfg.gripper_explore_std)
+        print(
+            f"\n[INFO] Step {env.common_step_counter}: gripper explores again, closed signal {signal:.2f} -> "
+            f"{signal * scale:.2f}, randomness {old_std:.2f} -> {cfg.gripper_explore_std:.2f}"
+        )
+
+    agent.update = update
 
 
 @hydra_task_config(args_cli.task, agent_cfg_entry_point)
@@ -221,6 +263,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     if resume_path:
         print(f"[INFO] Loading model checkpoint from: {resume_path}")
         runner.agent.load(resume_path)
+
+    # let the gripper explore again once the robots can line up the cube
+    if args_cli.ml_framework.startswith("torch") and algorithm == "ppo":
+        add_gripper_exploration(runner.agent, env.unwrapped)
 
     # run training
     runner.run()
