@@ -129,38 +129,49 @@ def add_gripper_exploration(agent, env):
     cfg = env.cfg
     if getattr(cfg, "gripper_explore_std", 0.0) <= 0.0:
         return
+    # What a "boost" is: the robot learned to line up the cube but keeps the gripper closed, because the policy is
+    # so sure about "closed" that it never tries "open". A boost makes it less sure, so it tries opening sometimes
+    # and can learn from the release reward. The first, second, third... boost are all this same code running again.
     policy = agent.policy
     original_update = agent.update
     last_step = -cfg.gripper_explore_every
 
+    # Runs after every normal PPO update and checks if a boost is needed
     def update(*args, **kwargs):
         nonlocal last_step
         original_update(*args, **kwargs)
 
-        # Wait until enough attempts have ended to know the success rate
+        # BOOST CHECK 1: enough attempts have ended to know the success rate, and most robots line up the cube
         attempts = min(env.attempt_count, len(env.attempt_results))
         if attempts < 300 or env.lined_up_rate < cfg.gripper_explore_lined_up:
             return
+        # BOOST CHECK 2: the robots still do not let go. Once they succeed often enough, no more boosts happen
         if env.attempt_results[:attempts].mean() >= cfg.gripper_explore_success:
             return
+        # BOOST CHECK 3: the last boost was long enough ago. This is what separates the first and second boost
         if env.common_step_counter - last_step < cfg.gripper_explore_every:
             return
         last_step = env.common_step_counter
 
-        # Action 7 is the gripper. Only its sign matters, so scaling it down does not change what the policy
-        # does on average, but it lets the randomness reach "open" again
+        # Action 7 is the gripper (positive = close, negative = open). Only its sign matters, so scaling it down
+        # does not change what the policy does on average, but it lets the randomness reach "open" again
         signal = float(env.gripper_signal)
         scale = min(1.0, cfg.gripper_explore_signal / max(signal, 1e-6)) if signal > 0.0 else 1.0
         old_std = policy.log_std_parameter[7].exp().item()
+        # >>> THE BOOST HAPPENS HERE <<<
         with torch.no_grad():
+            # Part 1: make the "closed" signal weaker, for example 4.6 -> 1.6
             policy.policy_layer.weight[7] *= scale
             policy.policy_layer.bias[7] *= scale
+            # Part 2: set the randomness of the gripper, so it opens by chance in about 1 of 20 steps
             policy.log_std_parameter[7] = math.log(cfg.gripper_explore_std)
+        # Shows up in the terminal once per boost
         print(
             f"\n[INFO] Step {env.common_step_counter}: gripper explores again, closed signal {signal:.2f} -> "
             f"{signal * scale:.2f}, randomness {old_std:.2f} -> {cfg.gripper_explore_std:.2f}"
         )
 
+    # From now on PPO calls the function above instead of its own update
     agent.update = update
 
 
@@ -264,7 +275,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         print(f"[INFO] Loading model checkpoint from: {resume_path}")
         runner.agent.load(resume_path)
 
-    # let the gripper explore again once the robots can line up the cube
+    # BOOST: switched on here, let the gripper explore again once the robots can line up the cube
     if args_cli.ml_framework.startswith("torch") and algorithm == "ppo":
         add_gripper_exploration(runner.agent, env.unwrapped)
 

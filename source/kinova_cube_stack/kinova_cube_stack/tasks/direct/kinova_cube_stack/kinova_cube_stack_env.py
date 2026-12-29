@@ -61,6 +61,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.attempt_results = torch.zeros(1000, device=self.device)
         self.attempt_count = 0
 
+        # BOOST: these values are only measured here, train.py uses them to decide when to boost the gripper
         # Smoothed share of normally started robots with the cube in place, held or released
         self.lined_up_rate = 0.0
         # Smoothed gripper signal (before clamping) while the cube is in place and held
@@ -142,6 +143,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # This is important so that the robot can do small, controlled movements 
         # Without this the robot would violently snap and move to extreme positions
         
+        # BOOST: remember the gripper action before clamping, to see how strong the "closed" signal is
         self.raw_gripper_action = actions[:, 7].clone()
         self.actions = actions.clone().clamp(-1.0, 1.0)
         if self.cfg.fixed_move_up:
@@ -421,9 +423,11 @@ class KinovaCubeStackEnv(DirectRLEnv):
         is_stacked = (on_target & (finger < 0.1)).float()
         normal = (~self.placed_start).float()
         self.extras["log"]["stacked"] = (is_stacked * normal).sum() / normal.sum().clamp(min=1.0)
+        # BOOST: share of robots with the cube in place, a boost needs at least gripper_explore_lined_up (80%)
         lined_up = (on_target.float() * normal).sum() / normal.sum().clamp(min=1.0)
         self.lined_up_rate = 0.99 * self.lined_up_rate + 0.01 * lined_up
         self.extras["log"]["lined_up"] = lined_up
+        # BOOST: how strongly the policy says "closed" while it holds the cube in place
         held = on_target & (finger > 0.3)
         if held.any():
             self.gripper_signal = 0.99 * self.gripper_signal + 0.01 * self.raw_gripper_action[held].mean()

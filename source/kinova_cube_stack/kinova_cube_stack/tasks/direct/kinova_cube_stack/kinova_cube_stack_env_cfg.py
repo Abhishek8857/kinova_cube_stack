@@ -44,6 +44,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     placed_start_prob: float = 0.3      # Fraction of episodes, set to 0.0 to always start normally
     placed_buffer_size: int = 2048      # Number of placed states to remember
 
+    # BOOST settings, the boost itself is in add_gripper_exploration() in scripts/skrl/train.py
     # Learning to release: once enough robots line up the cube but almost none let go, train.py makes the gripper
     # explore again, because by then the policy is so sure about "closed" that it never tries to open
     gripper_explore_std: float = 1.0        # New randomness (std) of the gripper action, set to 0.0 to turn this off
