@@ -46,6 +46,8 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self._actions = torch.zeros(self.num_envs, 8, device=self.device)
         self.arm_target = self.robot.data.default_joint_pos[:, self.arm_joint_ids].clone()
         self.finger_target = self.robot.data.default_joint_pos[:, self.finger_id].clone()
+        self.gripper_close = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.gripper_wait = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.cube_lost = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         
 
@@ -61,7 +63,6 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.attempt_results = torch.zeros(1000, device=self.device)
         self.attempt_count = 0
 
-        # BOOST: these values are only measured here, train.py uses them to decide when to boost the gripper
         # Smoothed share of normally started robots with the cube in place, held or released
         self.lined_up_rate = 0.0
         # Smoothed gripper signal (before clamping) while the cube is in place and held
@@ -143,14 +144,20 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # This is important so that the robot can do small, controlled movements 
         # Without this the robot would violently snap and move to extreme positions
         
-        # BOOST: remember the gripper action before clamping, to see how strong the "closed" signal is
         self.raw_gripper_action = actions[:, 7].clone()
         self.actions = actions.clone().clamp(-1.0, 1.0)
         if self.cfg.fixed_move_up:
             self._apply_fixed_move_up()
 
         # positive action closes the gripper gently (0.43), otherwise it opens
-        self.finger_target = torch.where(self.actions[:, 7] > 0, self.cfg.gripper_closed_pos, 0.0)
+        # After a switch the gripper keeps its command for a moment, like a real gripper. Otherwise a random "open"
+        # lasts a single step, which only makes the cube slip and never shows that letting go pays off
+        want_close = self.actions[:, 7] > 0
+        self.gripper_wait = (self.gripper_wait - 1).clamp(min=0)
+        switch = (want_close != self.gripper_close) & (self.gripper_wait == 0)
+        self.gripper_close = torch.where(switch, want_close, self.gripper_close)
+        self.gripper_wait = torch.where(switch, self.cfg.gripper_min_hold_steps, self.gripper_wait)
+        self.finger_target = torch.where(self.gripper_close, self.cfg.gripper_closed_pos, 0.0)
 
         # Move the stored target instead of the measured position, so the arm holds its pose
         # when the action is zero instead of slowly sagging under gravity
@@ -327,15 +334,16 @@ class KinovaCubeStackEnv(DirectRLEnv):
         # reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3)) * (1.0 - (is_gripper_close_enough * gripper_close_weight))
         # Wow what a suprise that this also didnt work....
         
-        # Trying this now 
-        reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3))
+        # Pointing down pays from the very first step. Without this the robot reaches the cube with a tilted gripper,
+        # where grasping pays almost nothing, and gets stuck there
+        eef_rot = matrix_from_quat(self.robot.data.body_quat_w[:, self.eef_id, :])
+        # 0 deg: 1.0 ; 20 deg: 0.78 ; 45 deg: 0.25
+        gripper_down = (-eef_rot[:, 2, 2]).clamp(0.0, 1.0) ** 4
+        reach_reward = (1.0 - torch.tanh(dist_eef_from_red_cube / 0.3)) * (0.3 + 0.7 * gripper_down)
         
         # ------ Alignment: gripper pointing down and cube lying flat ------
         # Without this the robot holds the cube tilted, and it falls when released
-        eef_rot = matrix_from_quat(self.robot.data.body_quat_w[:, self.eef_id, :])
         red_rot = matrix_from_quat(self.red_cube.data.root_quat_w)
-        # 0 deg: 1.0 ; 20 deg: 0.78 ; 45 deg: 0.25
-        gripper_down = (-eef_rot[:, 2, 2]).clamp(0.0, 1.0) ** 4
         # Cosine of the cube tilt. Any face can point up, so take the best one
         cube_up = red_rot[:, 2, :].abs().max(dim=-1).values
         # 0 deg: 1.0 ; 45 deg: 0.0
@@ -343,7 +351,10 @@ class KinovaCubeStackEnv(DirectRLEnv):
         alignment = gripper_down * cube_flat
 
         # ------ Stage 2: Grasping -------------------------
-        grasp_reward = is_gripper_close_enough.float() * gripper_close_weight * 2.0 * alignment
+        # Opening for a single step already drops the cube, so keeping the gripper commanded closed pays right away.
+        # Without this the robot opens by chance too often to ever discover lifting
+        hold_command = (self.finger_target > 0.0).float()
+        grasp_reward = is_gripper_close_enough.float() * (gripper_close_weight * 2.0 + hold_command) * alignment
         
         # ------ Stage 3: Lifting --------------------------
         LIFT_TARGET = 0.1
@@ -380,7 +391,10 @@ class KinovaCubeStackEnv(DirectRLEnv):
 
         # Holding pays 24. Letting go is risky, so it pays much more, most when the arm keeps still
         arm_still = torch.exp(-0.5 * torch.sum(self.actions[:, :7] ** 2, dim=-1))
-        release_reward = on_target.float() * (24.0 + 120.0 * open_frac * arm_still)
+        # The fingers need several steps to open, so a single "open" command would pay almost nothing. Pay for the
+        # command itself too, then every step the robot tries to let go is already better than holding
+        open_command = (self.finger_target <= 0.0).float()
+        release_reward = on_target.float() * (24.0 + 40.0 * open_command + 120.0 * open_frac * arm_still)
 
         # Remember placed states that are still held
         if self.cfg.placed_start_prob > 0.0 and self.common_step_counter % 10 == 0:
@@ -415,19 +429,21 @@ class KinovaCubeStackEnv(DirectRLEnv):
         self.extras["log"] = {f"reward/{k}": v.mean() for k, v in rewards.items()}
         self.extras["log"]["gripper_tilt_deg"] = torch.rad2deg(torch.acos((-eef_rot[:, 2, 2]).clamp(-1.0, 1.0))).mean()
         self.extras["log"]["cube_lost"] = self.cube_lost.float().mean()
+       
         # Only count episodes that started normally, the others start with the cube already placed
         # Share of the last 1000 normal attempts that ended with a stacked cube
         attempts = min(self.attempt_count, len(self.attempt_results))
         if attempts > 0:
             self.extras["log"]["success_rate"] = self.attempt_results[:attempts].mean()
+       
         is_stacked = (on_target & (finger < 0.1)).float()
         normal = (~self.placed_start).float()
         self.extras["log"]["stacked"] = (is_stacked * normal).sum() / normal.sum().clamp(min=1.0)
-        # BOOST: share of robots with the cube in place, a boost needs at least gripper_explore_lined_up (80%)
+       
         lined_up = (on_target.float() * normal).sum() / normal.sum().clamp(min=1.0)
         self.lined_up_rate = 0.99 * self.lined_up_rate + 0.01 * lined_up
         self.extras["log"]["lined_up"] = lined_up
-        # BOOST: how strongly the policy says "closed" while it holds the cube in place
+       
         held = on_target & (finger > 0.3)
         if held.any():
             self.gripper_signal = 0.99 * self.gripper_signal + 0.01 * self.raw_gripper_action[held].mean()
@@ -436,7 +452,7 @@ class KinovaCubeStackEnv(DirectRLEnv):
                 
         if self.common_step_counter % 1000 == 0:
             # Highest value each reward can reach per step, used to scale the bars
-            max_rewards = {"reach": 1.0, "grasp": 2.0, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 144.0}
+            max_rewards = {"reach": 1.0, "grasp": 2.1, "lift": 5.0, "carry": 7.0, "place": 9.0, "release": 184.0}
             line = "-" * 46
             rows = [f"\n{line}", f" STEP {self.common_step_counter}", line]
             for name, value in rewards.items():
@@ -596,10 +612,15 @@ class KinovaCubeStackEnv(DirectRLEnv):
 
         # Start some episodes with the cube already placed, so the policy learns to open and stay still
         env_ids = torch.as_tensor(env_ids, device=self.device)
+        self.gripper_close[env_ids] = False
+        self.gripper_wait[env_ids] = 0
         self.placed_start[env_ids] = False
         self.stacked_steps[env_ids] = 0
         self.move_up_steps[env_ids] = 0
-        if self.placed_count > 0 and self.cfg.placed_start_prob > 0.0:
+        # Only once enough robots line up the cube by themselves. A single lucky placement at the very beginning would
+        # otherwise start them too early, and the robot would only learn the practice and never to reach the cube
+        practice_ready = self.placed_count > 0 and self.lined_up_rate >= self.cfg.placed_start_lined_up
+        if practice_ready and self.cfg.placed_start_prob > 0.0:
             chosen = env_ids[torch.rand(len(env_ids), device=self.device) < self.cfg.placed_start_prob]
             if len(chosen) > 0:
                 self.placed_start[chosen] = True

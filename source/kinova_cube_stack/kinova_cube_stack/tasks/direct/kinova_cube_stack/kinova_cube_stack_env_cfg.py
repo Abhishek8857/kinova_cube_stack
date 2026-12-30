@@ -35,6 +35,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     # Highest finger target (rad), 0.0 = open. The cube stops the fingers at about 0.40, so 0.43 is a light squeeze
     # Do not raise it to the real limit (0.7854): the simulated gripper becomes unstable and throws the cube
     gripper_closed_pos: float = 0.43
+    gripper_min_hold_steps: int = 15    # After opening or closing, keep it for this long (steps, 15 = 0.25 s)
 
     # End the episode when the red cube is lost
     lost_cube_distance: float = 0.15    # Gripper further than this from the red cube (m)
@@ -42,6 +43,7 @@ class KinovaCubeStackEnvCfg(DirectRLEnvCfg):
     
     # Learning to release: some episodes start with the cube already placed and the fingers partly open
     placed_start_prob: float = 0.3      # Fraction of episodes, set to 0.0 to always start normally
+    placed_start_lined_up: float = 0.2  # Start with this only once this share of normal robots lines up the cube
     placed_buffer_size: int = 2048      # Number of placed states to remember
 
     # BOOST settings, the boost itself is in add_gripper_exploration() in scripts/skrl/train.py

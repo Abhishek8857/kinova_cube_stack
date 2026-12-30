@@ -9,7 +9,7 @@ models:
     class: GaussianMixin
     clip_actions: False
     clip_log_std: True
-    min_log_std: -20.0
+    min_log_std: -1.2  # Keep the randomness (std) at 0.30 or higher, so the robot never stops trying new things
     max_log_std: 0.5
     initial_log_std: -0.5
     network:
